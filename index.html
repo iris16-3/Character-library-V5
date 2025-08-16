@@ -1,0 +1,720 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Character Library</title>
+<style>
+    body { font-family: sans-serif; background: white; margin: 0; padding: 0; }
+    #app { display: flex; padding: 10px; max-width: 1100px; margin: auto; gap: 20px; }
+    #main { flex: 2; }
+    #notes { flex: 1; border-left: 1px solid #ccc; padding-left: 10px; max-height: calc(100vh - 40px); overflow-y: auto; }
+    button { margin: 3px; padding: 6px 10px; font-size: 14px; }
+    input, textarea, select { margin: 3px 0; padding: 5px; font-size: 14px; width: 100%; box-sizing: border-box; }
+    .section { border: 1px solid #ccc; padding: 8px; margin-bottom: 8px; border-radius: 5px; }
+    .title { font-weight: bold; }
+    .small-btn { font-size: 12px; padding: 4px 6px; }
+    .history-box { max-height: 220px; overflow-y: auto; padding: 6px; }
+    .history-main { font-weight: 600; }
+    .history-detail { margin-left: 12px; color: #444; font-style: italic; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+
+<script>
+// ===== State =====
+let folders = JSON.parse(localStorage.getItem('folders') || '[]');
+let currentFolderIndex = null;
+let currentCharacterIndex = null;
+let playCharacters = [];
+let turnCount = 0;
+let historyLog = []; // array of { main: string, detail?: string } or string for legacy
+let enemyHP = 0;
+let notes = []; // {text, duration}
+let pendingActions = []; // delayed actions
+let initialSessionSnapshot = null;
+
+// ===== Persistence =====
+function saveData() {
+    localStorage.setItem('folders', JSON.stringify(folders));
+}
+
+// Backwards-compat: ensure characters have crit fields
+folders = folders.map(f => ({
+    ...f,
+    characters: (f.characters || []).map(c => ({
+        critChance: c.critChance ?? 0,
+        critMultiplier: c.critMultiplier ?? 1,
+        energy: c.energy ?? 0,
+        abilities: c.abilities ?? [],
+        maxEnergy: c.maxEnergy ?? 0,
+        hp: c.hp ?? 0,
+        atk: c.atk ?? 0,
+        element: c.element ?? '',
+        description: c.description ?? '',
+        name: c.name ?? 'Unnamed',
+        ...c
+    }))
+}));
+
+// ===== UI Shell =====
+function showScreen(html, backFunc, notesHtml = "") {
+    const app = document.getElementById('app');
+    app.innerHTML = "";
+
+    const mainDiv = document.createElement('div');
+    mainDiv.id = "main";
+
+    if (backFunc) {
+        const backBtn = document.createElement('button');
+        backBtn.textContent = "Back";
+        backBtn.onclick = backFunc;
+        mainDiv.appendChild(backBtn);
+    }
+
+    const container = document.createElement('div');
+    container.innerHTML = html;
+    mainDiv.appendChild(container);
+    app.appendChild(mainDiv);
+
+    if (notesHtml) {
+        const notesDiv = document.createElement('div');
+        notesDiv.id = "notes";
+        notesDiv.innerHTML = notesHtml;
+        app.appendChild(notesDiv);
+    }
+}
+
+// ===== Start Screen =====
+function startScreen() {
+    showScreen(`
+        <h2>Character Library</h2>
+        <button onclick="manageLibrary()">Manage Library</button>
+        <button onclick="startPlaySetup()">Play Mode</button>
+        <button class="small-btn" title="Runs a quick self-check" onclick="runDevTests()">Run Dev Tests</button>
+    `);
+}
+
+// ===== Library Management =====
+function manageLibrary() {
+    let html = '<h3>Folders</h3>' +
+    '<div class="section">' +
+        '<input id="newFolderName" placeholder="Folder Name">' +
+        '<button onclick="addFolder()">Add Folder</button>' +
+    '</div>';
+
+    folders.forEach((folder, idx) => {
+        html += '<div class="section">' +
+            `<span class="title">${folder.name}</span>` +
+            `<button class="small-btn" onclick="editFolder(${idx})">Edit</button>` +
+            `<button class="small-btn" onclick="deleteFolder(${idx})">Delete</button>` +
+        '</div>';
+    });
+
+    showScreen(html, startScreen);
+}
+
+function addFolder() {
+    const name = (document.getElementById('newFolderName').value || '').trim();
+    if (!name) return;
+    folders.push({ name, characters: [] });
+    saveData();
+    manageLibrary();
+}
+
+function deleteFolder(idx) {
+    if (!confirm("Delete this folder?")) return;
+    folders.splice(idx, 1);
+    saveData();
+    manageLibrary();
+}
+
+function editFolder(idx) {
+    currentFolderIndex = idx;
+    const folder = folders[idx];
+
+    let html = `<h3>${folder.name}</h3>`;
+    html += '<div class="section">' +
+        '<input id="charName" placeholder="Character Name">' +
+        '<textarea id="charDesc" placeholder="Character Description"></textarea>' +
+        '<input id="charMaxEnergy" type="number" placeholder="Max Energy">' +
+        '<input id="charElement" placeholder="Element">' +
+        '<input id="charHP" type="number" placeholder="HP">' +
+        '<input id="charATK" type="number" placeholder="ATK">' +
+        '<input id="charCritChance" type="number" placeholder="Crit Chance (0-100)">' +
+        '<input id="charCritMult" type="number" step="0.1" placeholder="Crit Multiplier (display only)">' +
+        '<button onclick="addCharacter()">Add Character</button>' +
+    '</div>';
+
+    folder.characters.forEach((char, cidx) => {
+        html += '<div class="section">' +
+            `<span class="title">${char.name}</span> - ${char.description}<br>` +
+            `Element: ${char.element}, HP: ${char.hp}, ATK: ${char.atk}, MaxEnergy: ${char.maxEnergy}, CritChance: ${char.critChance}%, CritMult: ${char.critMultiplier}` +
+            `<button class="small-btn" onclick="editCharacter(${cidx})">Edit</button>` +
+            `<button class="small-btn" onclick="deleteCharacter(${cidx})">Delete</button>` +
+        '</div>';
+    });
+
+    showScreen(html, manageLibrary);
+}
+
+function addCharacter() {
+    const name = (document.getElementById('charName').value || '').trim();
+    const description = (document.getElementById('charDesc').value || '').trim();
+    const maxEnergy = parseInt(document.getElementById('charMaxEnergy').value) || 0;
+    const element = (document.getElementById('charElement').value) || '';
+    const hp = parseInt(document.getElementById('charHP').value) || 0;
+    const atk = parseInt(document.getElementById('charATK').value) || 0;
+    const critChance = Math.max(0, Math.min(100, parseFloat(document.getElementById('charCritChance').value) || 0));
+    const critMultiplier = parseFloat(document.getElementById('charCritMult').value) || 1;
+    if (!name) return;
+
+    folders[currentFolderIndex].characters.push({
+        name, description, maxEnergy, abilities: [], energy: 0, element, hp, atk,
+        critChance, critMultiplier
+    });
+    saveData();
+    editFolder(currentFolderIndex);
+}
+
+function deleteCharacter(cidx) {
+    if (!confirm("Delete this character?")) return;
+    folders[currentFolderIndex].characters.splice(cidx, 1);
+    saveData();
+    editFolder(currentFolderIndex);
+}
+
+function editCharacter(cidx) {
+    currentCharacterIndex = cidx;
+    const char = folders[currentFolderIndex].characters[cidx];
+
+    let html = `<h3>${char.name}</h3>`;
+    html += `<p>${char.description} (Max Energy: ${char.maxEnergy})</p>`;
+
+    html += '<div class="section">' +
+        '<h4>Stats (editable)</h4>' +
+        `<input id="editName" placeholder="Name" value="${char.name}">` +
+        `<textarea id="editDesc" placeholder="Description">${char.description}</textarea>` +
+        `<input id="editMaxEnergy" type="number" placeholder="Max Energy" value="${char.maxEnergy}">` +
+        `<input id="editElement" placeholder="Element" value="${char.element}">` +
+        `<input id="editHP" type="number" placeholder="HP" value="${char.hp}">` +
+        `<input id="editATK" type="number" placeholder="ATK" value="${char.atk}">` +
+        `<input id="editCritChance" type="number" placeholder="Crit Chance (0-100)" value="${char.critChance}">` +
+        `<input id="editCritMult" type="number" step="0.1" placeholder="Crit Multiplier" value="${char.critMultiplier}">` +
+        '<button onclick="saveCharStats()">Save Stats</button>' +
+    '</div>';
+
+    html += '<div class="section">' +
+        '<h4>Add Ability</h4>' +
+        '<input id="abName" placeholder="Ability Name">' +
+        '<textarea id="abDesc" placeholder="Ability Description"></textarea>' +
+        '<select id="abType">' +
+            '<option value="damage">Damage</option>' +
+            '<option value="utility">Utility</option>' +
+        '</select>' +
+        '<div class="section">' +
+            '<strong>Damage fields (used if Damage)</strong>' +
+            '<select id="abScalingStat"><option value="ATK">ATK</option><option value="HP">HP</option></select>' +
+            '<input id="abScalingPercent" type="number" placeholder="Scaling % (e.g. 100)">' +
+            '<select id="abTiming"><option value="instant">Instant</option><option value="delayed">Delayed</option></select>' +
+            '<input id="abDelayTurns" type="number" placeholder="Delay turns (if delayed)">' +
+            '<label><input id="abCritEnabled" type="checkbox"> Crit Enabled</label>' +
+        '</div>' +
+        '<input id="abEnergyGain" type="number" placeholder="Energy Gain (for basic)">' +
+        '<button onclick="addAbility(false)">Add Basic Ability</button>' +
+    '</div>';
+
+    html += '<div class="section">' +
+        '<h4>Special Ability</h4>' +
+        '<input id="spName" placeholder="Special Ability Name">' +
+        '<textarea id="spDesc" placeholder="Special Ability Description"></textarea>' +
+        '<input id="spEnergyReq" type="number" placeholder="Energy Requirement">' +
+        '<select id="spType">' +
+            '<option value="damage">Damage</option>' +
+            '<option value="utility">Utility</option>' +
+        '</select>' +
+        '<div class="section">' +
+            '<strong>Damage fields (used if Damage)</strong>' +
+            '<select id="spScalingStat"><option value="ATK">ATK</option><option value="HP">HP</option></select>' +
+            '<input id="spScalingPercent" type="number" placeholder="Scaling % (e.g. 100)">' +
+            '<select id="spTiming"><option value="instant">Instant</option><option value="delayed">Delayed</option></select>' +
+            '<input id="spDelayTurns" type="number" placeholder="Delay turns (if delayed)">' +
+            '<label><input id="spCritEnabled" type="checkbox"> Crit Enabled</label>' +
+        '</div>' +
+        '<button onclick="addAbility(true)">Add Special Ability</button>' +
+    '</div>';
+
+    char.abilities.forEach((ab, aidx) => {
+        const typeLabel = ab.type || 'basic';
+        let damageInfo = '';
+        if (ab.type === 'damage') {
+            damageInfo = `(Scaling: ${ab.scalingPercent || 100}% ${ab.scalingStat || 'ATK'}, ${ab.timing || 'instant'}${ab.timing === 'delayed' ? ', delay:' + (ab.delay || 0) : ''})`;
+        }
+        html += '<div class="section">' +
+            `<span class="title">${ab.name}</span><br>` +
+            `<em>${ab.description}</em><br>` +
+            `Type: ${typeLabel} ${damageInfo}` +
+            `<button class="small-btn" onclick="deleteAbility(${aidx})">Delete</button>` +
+        '</div>';
+    });
+
+    showScreen(html, () => editFolder(currentFolderIndex));
+}
+
+function saveCharStats() {
+    const char = folders[currentFolderIndex].characters[currentCharacterIndex];
+    char.name = (document.getElementById('editName').value || '').trim() || char.name;
+    char.description = (document.getElementById('editDesc').value || '').trim() || char.description;
+    char.maxEnergy = parseInt(document.getElementById('editMaxEnergy').value) || char.maxEnergy;
+    char.element = (document.getElementById('editElement').value) || char.element;
+    char.hp = parseInt(document.getElementById('editHP').value) || char.hp;
+    char.atk = parseInt(document.getElementById('editATK').value) || char.atk;
+    char.critChance = Math.max(0, Math.min(100, parseFloat(document.getElementById('editCritChance').value) || char.critChance));
+    char.critMultiplier = parseFloat(document.getElementById('editCritMult').value) || char.critMultiplier;
+    saveData();
+    editCharacter(currentCharacterIndex);
+}
+
+function addAbility(special) {
+    const char = folders[currentFolderIndex].characters[currentCharacterIndex];
+    if (special) {
+        const name = (document.getElementById('spName').value || '').trim();
+        const description = (document.getElementById('spDesc').value || '').trim();
+        const energyReq = parseInt(document.getElementById('spEnergyReq').value) || 0;
+        const type = document.getElementById('spType').value;
+        const ability = { name, description, special: true, energyReq, type };
+        if (type === 'damage') {
+            ability.scalingStat = document.getElementById('spScalingStat').value;
+            ability.scalingPercent = parseFloat(document.getElementById('spScalingPercent').value) || 100;
+            ability.timing = document.getElementById('spTiming').value;
+            ability.delay = parseInt(document.getElementById('spDelayTurns').value) || 0;
+            ability.critEnabled = !!document.getElementById('spCritEnabled').checked;
+        }
+        if (!name) return;
+        char.abilities.push(ability);
+        // clear
+        document.getElementById('spName').value = '';
+        document.getElementById('spDesc').value = '';
+        document.getElementById('spEnergyReq').value = '';
+    } else {
+        const name = (document.getElementById('abName').value || '').trim();
+        const description = (document.getElementById('abDesc').value || '').trim();
+        const energyGain = parseInt(document.getElementById('abEnergyGain').value) || 0;
+        const type = document.getElementById('abType').value;
+        const ability = { name, description, special: false, energyGain, type };
+        if (type === 'damage') {
+            ability.scalingStat = document.getElementById('abScalingStat').value;
+            ability.scalingPercent = parseFloat(document.getElementById('abScalingPercent').value) || 100;
+            ability.timing = document.getElementById('abTiming').value;
+            ability.delay = parseInt(document.getElementById('abDelayTurns').value) || 0;
+            ability.critEnabled = !!document.getElementById('abCritEnabled').checked;
+        }
+        if (!name) return;
+        char.abilities.push(ability);
+        document.getElementById('abName').value = '';
+        document.getElementById('abDesc').value = '';
+        document.getElementById('abEnergyGain').value = '';
+    }
+    saveData();
+    editCharacter(currentCharacterIndex);
+}
+
+function deleteAbility(aidx) {
+    folders[currentFolderIndex].characters[currentCharacterIndex].abilities.splice(aidx, 1);
+    saveData();
+    editCharacter(currentCharacterIndex);
+}
+
+// ===== Play Setup =====
+function startPlaySetup() {
+    let html = '<h3>Select Characters (up to 3)</h3>';
+    let allChars = [];
+    folders.forEach((f, fidx) => f.characters.forEach((c, cidx) => allChars.push({c, fidx, cidx})));
+
+    for (let i = 0; i < 3; i++) {
+        html += `<select id="charSelect${i}">` +
+            '<option value="">None</option>' +
+            allChars.map((o, idx) => `<option value="${idx}">${o.c.name}</option>`).join('') +
+        '</select><br>';
+    }
+
+    html += '<input id="enemyHP" type="number" placeholder="Enemy HP">' +
+    '<button onclick="startPlay()">Start</button>';
+
+    showScreen(html, startScreen);
+}
+
+function startPlay() {
+    let allChars = [];
+    folders.forEach((f, fidx) => f.characters.forEach((c, cidx) => allChars.push({c, fidx, cidx, data: JSON.parse(JSON.stringify(c))})));
+
+    playCharacters = [];
+    for (let i = 0; i < 3; i++) {
+        const val = document.getElementById(`charSelect${i}`).value;
+        if (val !== "") {
+            const sel = allChars[val];
+            const cloned = JSON.parse(JSON.stringify(sel.data));
+            cloned.originFolderIndex = sel.fidx;
+            cloned.originCharacterIndex = sel.cidx;
+            playCharacters.push(cloned);
+        }
+    }
+
+    enemyHP = parseInt(document.getElementById('enemyHP').value) || 0;
+    turnCount = 0;
+    historyLog = [];
+    notes = [];
+    pendingActions = [];
+    // save initial snapshot so resetPlay can revert
+    initialSessionSnapshot = {
+        playCharacters: JSON.parse(JSON.stringify(playCharacters)),
+        enemyHP: enemyHP,
+        turnCount: 0,
+        historyLog: [],
+        notes: []
+    };
+    playMode();
+}
+
+// ===== Play Mode =====
+function playMode() {
+    let html = `<h3>Play Mode</h3>`;
+    html += `<p>Enemy HP: ${enemyHP}</p>`;
+    html += '<input id="hpChange" type="number" placeholder="HP Change Value">' +
+            '<button onclick="changeHP(true)">+ HP</button>' +
+            '<button onclick="changeHP(false)">- HP</button>' +
+            `<p>Turn: ${turnCount}</p>`;
+
+    html += '<div>';
+    playCharacters.forEach((char, idx) => {
+        html += '<div class="section">' +
+            `<span class="title">${char.name}</span> (Element: ${char.element}, HP: ${char.hp}, ATK: ${char.atk})<br>` +
+            `Energy: ${char.energy}/${char.maxEnergy} — CritChance: ${char.critChance ?? 0}% — CritMult: ${char.critMultiplier ?? 1}<br>`;
+        char.abilities.forEach((ab, aidx) => {
+            html += `<button class="small-btn" onclick="useAbility(${idx}, ${aidx})">${ab.name}</button> - ${ab.description}<br>`;
+        });
+        html += '</div>';
+    });
+    html += '</div>';
+
+    html += '<div class="section">' +
+        '<h4>Add Custom Event</h4>' +
+        '<select id="eventTurnType">' +
+            '<option value="same">Same Turn</option>' +
+            '<option value="next">Next Turn</option>' +
+        '</select>' +
+        '<input id="customEventText" placeholder="Event Text">' +
+        '<button onclick="addCustomEvent()">Add Event</button>' +
+    '</div>';
+
+    html += '<h4>History</h4>';
+    html += '<div class="section history-box">';
+    historyLog.forEach(h => {
+        if (typeof h === 'string') {
+            html += `<div>${h}</div>`;
+        } else {
+            html += `<div class="history-main">${h.main}</div>`;
+            if (h.detail) html += `<div class="history-detail">${h.detail}</div>`;
+        }
+    });
+    html += '</div>';
+
+    html += '<button onclick="deleteLastLog()">Delete Last Log</button>' +
+             '<button onclick="resetPlay()">Reset</button>';
+
+    if (playCharacters.length > 0) {
+        html += '<div class="section">' +
+            '<h4>Adjust Character Energy / Stats (session-only)</h4>' +
+            '<select id="energyCharSelect">' + playCharacters.map((c, idx) => `<option value="${idx}">${c.name}</option>`).join('') + '</select><br>' +
+            '<select id="statSelect">' +
+                '<option value="energy">Energy</option>' +
+                '<option value="atk">ATK</option>' +
+                '<option value="hp">HP</option>' +
+                '<option value="critChance">Crit Chance</option>' +
+                '<option value="critMultiplier">Crit Multiplier</option>' +
+            '</select>' +
+            '<input id="statAmount" type="number" placeholder="Amount">' +
+            '<button onclick="adjustStat(true)">+ Apply</button>' +
+            '<button onclick="adjustStat(false)">- Apply</button>' +
+            '<p><em>Note: these changes only affect this play session and will not modify your saved library.</em></p>' +
+        '</div>';
+    }
+
+    // Notes side panel
+    let notesHtml = '<h3>Notes</h3>' +
+    '<div class="section">' +
+        '<textarea id="noteText" placeholder="Write a note..."></textarea>' +
+        '<input id="noteDuration" type="number" placeholder="Duration (turns)">' +
+        '<button onclick="addNote()">Add Note</button>' +
+    '</div>';
+
+    notes.forEach((n, idx) => {
+        notesHtml += '<div class="section">' +
+            `<span>${n.text}</span><br>` +
+            `<em>Remaining: ${n.duration} turns</em>` +
+            `<button class="small-btn" onclick="deleteNote(${idx})">Delete</button>` +
+        '</div>';
+    });
+
+    showScreen(html, startScreen, notesHtml);
+}
+
+// ===== Helpers: pending actions and notes =====
+function processTurnStart() {
+    // run pending actions scheduled for this turn (or earlier, resilient)
+    const toRun = pendingActions.filter(p => p.turnTrigger <= turnCount);
+    pendingActions = pendingActions.filter(p => p.turnTrigger > turnCount);
+    toRun.forEach(p => {
+        if (p.type === 'damage') {
+            enemyHP = Math.max(0, enemyHP - p.dmg);
+            historyLog.push({ main: `${turnCount} ${p.charName} delayed ${p.abilityName} triggered`, detail: `${p.dmg} dmg${p.isCrit ? ' (crit)' : ''}` });
+        }
+    });
+
+    // decrement notes
+    notes.forEach(n => n.duration--);
+    notes = notes.filter(n => n.duration > 0);
+}
+
+function decrementNotes() {
+    // called after a turn increment to process pending actions and notes
+    processTurnStart();
+}
+
+// ===== Play Actions =====
+function changeHP(add) {
+    const val = parseInt(document.getElementById('hpChange').value) || 0;
+    if (add) enemyHP += val; else enemyHP -= val;
+    playMode();
+}
+
+function useAbility(cidx, aidx) {
+    const char = playCharacters[cidx];
+    const ab = char && char.abilities && char.abilities[aidx];
+    if (!ab) return;
+
+    if (ab.type === 'damage') {
+        const baseStat = (ab.scalingStat === 'ATK') ? (char.atk || 0) : (char.hp || 0);
+        let baseDmg = Math.round((baseStat * (ab.scalingPercent || 100)) / 100);
+        const rand = Math.random() * 100;
+        const isCrit = !!ab.critEnabled && (rand < (char.critChance || 0));
+        if (isCrit) baseDmg = Math.round(baseDmg * (char.critMultiplier || 1));
+
+        if (ab.timing === 'delayed') {
+            turnCount++;
+            pendingActions.push({ turnTrigger: turnCount + (ab.delay || 0), type: 'damage', dmg: baseDmg, isCrit, charName: char.name, abilityName: ab.name });
+            decrementNotes();
+            historyLog.push({ main: `${turnCount} ${char.name} used ${ab.name}` });
+        } else {
+            turnCount++;
+            enemyHP = Math.max(0, enemyHP - baseDmg);
+            decrementNotes();
+            historyLog.push({ main: `${turnCount} ${char.name} used ${ab.name}`, detail: `${baseDmg} dmg${isCrit ? ' (crit)' : ''}` });
+        }
+
+        // energy changes are session-only and do NOT persist to folders
+        if (ab.special) {
+            if (char.energy >= (ab.energyReq || 0)) {
+                char.energy -= (ab.energyReq || 0);
+            } else {
+                alert('Not enough energy!');
+                return;
+            }
+        } else {
+            char.energy = Math.min(char.maxEnergy || 0, (char.energy || 0) + (ab.energyGain || 0));
+        }
+
+    } else {
+        // utility
+        turnCount++;
+        decrementNotes();
+        historyLog.push({ main: `${turnCount} ${char.name} used ${ab.name}` });
+    }
+
+    playMode();
+}
+
+function addCustomEvent() {
+    const turnType = document.getElementById('eventTurnType').value;
+    const eventText = (document.getElementById('customEventText').value || '').trim();
+    if (!eventText) return;
+    if (turnType === 'next') {
+        turnCount++;
+        processTurnStart();
+        historyLog.push({ main: `${turnCount} ${eventText}` });
+    } else {
+        historyLog.push({ main: `${turnCount} ${eventText}` });
+    }
+    document.getElementById('customEventText').value = "";
+    playMode();
+}
+
+function deleteLastLog() {
+    if (historyLog.length === 0) return;
+    const lastEntry = historyLog.pop();
+    const mainText = lastEntry.main || lastEntry;
+    const parts = (mainText + '').split(' ');
+    const maybeTurn = parseInt(parts[0]);
+    if (!isNaN(maybeTurn)) {
+        turnCount = Math.max(0, maybeTurn - 1);
+    }
+    playMode();
+}
+
+function resetPlay() {
+    if (initialSessionSnapshot) {
+        playCharacters = JSON.parse(JSON.stringify(initialSessionSnapshot.playCharacters));
+        enemyHP = initialSessionSnapshot.enemyHP;
+        turnCount = initialSessionSnapshot.turnCount;
+        historyLog = [];
+        notes = [];
+        pendingActions = [];
+        playMode();
+        return;
+    }
+    // fallback
+    turnCount = 0;
+    historyLog = [];
+    playCharacters.forEach(c => c.energy = 0);
+    notes = [];
+    pendingActions = [];
+    playMode();
+}
+
+function adjustStat(add) {
+    const idx = parseInt(document.getElementById('energyCharSelect').value);
+    const stat = document.getElementById('statSelect').value;
+    const val = parseFloat(document.getElementById('statAmount').value) || 0;
+    if (isNaN(idx) || !stat) return;
+    const char = playCharacters[idx];
+    if (!char) return;
+
+    if (stat === 'energy') {
+        if (add) char.energy = Math.min(char.maxEnergy || 0, (char.energy || 0) + val);
+        else char.energy = Math.max(0, (char.energy || 0) - val);
+    } else if (stat === 'atk') {
+        if (add) char.atk = (char.atk || 0) + val;
+        else char.atk = (char.atk || 0) - val;
+    } else if (stat === 'hp') {
+        if (add) char.hp = (char.hp || 0) + val;
+        else char.hp = Math.max(0, (char.hp || 0) - val);
+    } else if (stat === 'critChance') {
+        if (add) char.critChance = Math.min(100, (char.critChance || 0) + val);
+        else char.critChance = Math.max(0, (char.critChance || 0) - val);
+    } else if (stat === 'critMultiplier') {
+        if (add) char.critMultiplier = (char.critMultiplier || 1) + val;
+        else char.critMultiplier = Math.max(0, (char.critMultiplier || 1) - val);
+    }
+    // changes here are session-only
+    playMode();
+}
+
+function addNote() {
+    const text = (document.getElementById('noteText').value || '').trim();
+    const duration = parseInt(document.getElementById('noteDuration').value) || 0;
+    if (!text || duration <= 0) return;
+    notes.push({ text, duration });
+    document.getElementById('noteText').value = "";
+    document.getElementById('noteDuration').value = "";
+    playMode();
+}
+
+function deleteNote(idx) {
+    notes.splice(idx, 1);
+    playMode();
+}
+
+// ===== Dev Tests =====
+function runDevTests() {
+    const orig = JSON.stringify({ folders, currentFolderIndex, currentCharacterIndex, playCharacters, turnCount, historyLog, enemyHP, notes });
+
+    const results = [];
+    const ok = (name, pass, info = '') => results.push({ name, pass, info });
+
+    try {
+        ok('manageLibrary exists', typeof manageLibrary === 'function');
+        ok('startPlaySetup exists', typeof startPlaySetup === 'function');
+
+        // Test A: damage instant
+        folders = [{ name: 'Test', characters: [{ name: 'Hero', description: 'tester', maxEnergy: 10, critChance: 100, critMultiplier: 2, abilities: [{ name: 'Hit', description: 'hit', type: 'damage', scalingStat: 'ATK', scalingPercent: 100, timing: 'instant', critEnabled: true }], energy: 0, element: 'None', hp: 100, atk: 10 }] }];
+        playCharacters = [JSON.parse(JSON.stringify(folders[0].characters[0]))];
+        playCharacters[0].originFolderIndex = 0; playCharacters[0].originCharacterIndex = 0;
+        enemyHP = 1000; turnCount = 0; historyLog = []; notes = [];
+        playMode();
+        useAbility(0,0);
+        ok('Turn incremented after ability', turnCount === 1, `turnCount=${turnCount}`);
+        ok('History recorded detail', historyLog.length === 1 && historyLog[0].detail, JSON.stringify(historyLog));
+
+        // Test B: delayed damage scheduling + trigger
+        folders = [{ name: 'Test2', characters: [{ name: 'Hero2', description: 'delayer', maxEnergy: 10, critChance: 0, critMultiplier: 1, abilities: [{ name: 'DelayHit', description: 'delayed', type: 'damage', scalingStat: 'ATK', scalingPercent: 100, timing: 'delayed', delay: 1, critEnabled: false }], energy: 0, element: 'None', hp: 50, atk: 10 }] }];
+        playCharacters = [JSON.parse(JSON.stringify(folders[0].characters[0]))];
+        playCharacters[0].originFolderIndex = 0; playCharacters[0].originCharacterIndex = 0;
+        enemyHP = 500; turnCount = 0; historyLog = []; notes = [];
+        playMode();
+        useAbility(0,0); // schedules delayed
+        ok('Pending action scheduled', pendingActions.length === 1, `pending=${JSON.stringify(pendingActions)}`);
+        // advance turn to trigger pending
+        document.getElementById('eventTurnType') && (document.getElementById('eventTurnType').value = 'next');
+        document.getElementById('customEventText') && (document.getElementById('customEventText').value = 'Advance');
+        addCustomEvent(); // advances and processes
+        ok('Pending action executed (history contains delayed)', historyLog.some(h => (h.main && h.main.includes('delayed')) || (typeof h === 'string' && h.includes('delayed'))), JSON.stringify(historyLog));
+
+        // Test C: adjust stat session-only (does not persist to folders)
+        folders = [{ name: 'Test3', characters: [{ name: 'Adjusty', description: 'adj', maxEnergy: 10, critChance: 0, critMultiplier: 1, abilities: [], energy: 0, element: 'None', hp: 100, atk: 10 }] }];
+        playCharacters = [JSON.parse(JSON.stringify(folders[0].characters[0]))];
+        playCharacters[0].originFolderIndex = 0; playCharacters[0].originCharacterIndex = 0;
+        enemyHP = 0; turnCount = 0; historyLog = []; notes = [];
+        playMode();
+        // set DOM selects
+        document.getElementById('energyCharSelect') && (document.getElementById('energyCharSelect').value = '0');
+        document.getElementById('statSelect') && (document.getElementById('statSelect').value = 'atk');
+        document.getElementById('statAmount') && (document.getElementById('statAmount').value = '5');
+        adjustStat(true);
+        ok('Play char atk increased', playCharacters[0].atk === 15, `atk=${playCharacters[0].atk}`);
+        ok('Library char atk unchanged', folders[0].characters[0].atk === 10, `libAtk=${folders[0].characters[0].atk}`);
+
+        // Test D: resetPlay restores snapshot
+        folders = [{ name: 'Test4', characters: [{ name: 'Resetter', description: 'rst', maxEnergy: 10, critChance: 0, critMultiplier: 1, abilities: [], energy: 0, element: 'None', hp: 100, atk: 10 }] }];
+        playCharacters = [JSON.parse(JSON.stringify(folders[0].characters[0]))];
+        playCharacters[0].originFolderIndex = 0; playCharacters[0].originCharacterIndex = 0;
+        enemyHP = 999; turnCount = 0; historyLog = []; notes = [];
+        initialSessionSnapshot = { playCharacters: JSON.parse(JSON.stringify(playCharacters)), enemyHP: enemyHP, turnCount: 0, historyLog: [], notes: [] };
+        // mutate state
+        playCharacters[0].energy = 5; historyLog.push({ main: '1 something' }); notes.push({ text: 'note', duration: 2 }); enemyHP = 10;
+        resetPlay();
+        ok('Reset restored enemyHP', enemyHP === initialSessionSnapshot.enemyHP, `enemyHP=${enemyHP}`);
+        ok('Reset cleared history', historyLog.length === 0, `history=${JSON.stringify(historyLog)}`);
+        ok('Reset cleared notes', notes.length === 0, `notes=${JSON.stringify(notes)}`);
+
+        // Test E: ensure pendingActions cleared on reset
+        folders = [{ name: 'Test5', characters: [{ name: 'Del', description: 'd', maxEnergy: 10, critChance: 0, critMultiplier: 1, abilities: [{ name: 'Del1', description: 'd', type: 'damage', scalingStat: 'ATK', scalingPercent: 100, timing: 'delayed', delay: 2 }], energy: 0, element: 'None', hp: 100, atk: 10 }] }];
+        playCharacters = [JSON.parse(JSON.stringify(folders[0].characters[0]))];
+        playCharacters[0].originFolderIndex = 0; playCharacters[0].originCharacterIndex = 0;
+        enemyHP = 200; turnCount = 0; historyLog = []; notes = [];
+        playMode();
+        useAbility(0,0); // schedules
+        ok('Pending scheduled before reset', pendingActions.length === 1, `pending=${pendingActions.length}`);
+        resetPlay();
+        ok('Pending cleared on reset', pendingActions.length === 0, `pending=${pendingActions.length}`);
+
+    } catch (e) {
+        ok('Unexpected test error', false, e.message);
+    }
+
+    const state = JSON.parse(orig);
+    folders = state.folders; currentFolderIndex = state.currentFolderIndex; currentCharacterIndex = state.currentCharacterIndex;
+    playCharacters = state.playCharacters; turnCount = state.turnCount; historyLog = state.historyLog; enemyHP = state.enemyHP; notes = state.notes;
+    saveData();
+    startScreen();
+
+    const passed = results.filter(r => r.pass).length;
+    const total = results.length;
+    console.table(results);
+    alert(`Dev Tests: ${passed}/${total} passed. Check console for details.`);
+}
+
+// ===== Boot =====
+startScreen();
+</script>
+</body>
+</html>
